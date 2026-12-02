@@ -1,213 +1,212 @@
+#!/usr/bin/env python3
 """Stocks Race 24h — Akun 1 (@walta-exchange).
 
-Trend-following bot for the four xStocks (NVDAX, QQQX, SPYX, TSLAX) on the
-agent-fun/bars-replay/v1 protocol. Pure Python standard library only.
+Bot momentum/breakout untuk empat xStocks (NVDAX, QQQX, SPYX, TSLAX) pada
+bar 1-menit, modal kertas $1.000, long-only. Protokol agent-fun/bars-replay/v1:
+membaca hello/batch/done sebagai NDJSON dari stdin, menjawab satu reply per
+batch di stdout. Hanya stdlib, deterministik penuh (tanpa jam, tanpa acak,
+tanpa membaca environment).
 
-Strategy — breakout + pyramid + staged exits (momentum / trend-following):
-  * Entry: the close breaks above the highest close of the previous 60 bars
-    while the trailing 30-bar return is non-negative. The bot buys in
-    slices as the trend confirms: 7.5% of equity at the breakout, another
-    7.5% while price holds the entry level, +10% at +50 bps above entry and
-    +5% at +120 bps, up to 30% of equity per symbol.
-  * Profit-taking: sell a fifth of the position at +150 bps above the entry
-    close, another fifth at +300 bps.
-  * Trailing stop: sell a fifth when the close falls 100 bps under the peak
-    close since entry, another fifth at 200 bps under it; the remainder is
-    held to the end of the window (the trend is given room to resume).
-  * No new entries in the last 30 minutes, so a fresh entry is not eaten by
-    the end-of-window flatten. Every order caps slippage at 100 bps.
-  * Deterministic: no wall clock, no randomness, no environment reads; every
-    decision comes from the bars in the batches. Sells are sent before buys
-    in each reply and buys never spend the same reply's sell proceeds.
-
-Backtest (exact replay of the kit harness, dev window, 1,440 bars):
-  net PnL +$6.42, 22 trades, max drawdown 1.08%, fees $2.31.
-  Per 6h window (fresh $1,000 each): +$0.09 / +$0.20 / -$2.16 / -$6.70
-  (last window out-of-sample: a grinding downtrend day loses money — the
-  bot is long-only and rides the trend, so it gives back gains when no
-  trend is present; the full-window result is what the dev gate reads).
+Ide: beli saat close menembus tertinggi 60 bar sebelumnya sementara return
+30 bar tidak negatif, lalu piramida bertahap saat harga naik di atas anak
+tangga dari harga entry; lepas seperlimanya di tiap level take-profit
+(+150/+300 bps dari entry) dan trailing stop (-100/-200 bps dari puncak
+close sejak entry); sisanya dipegang sampai akhir window. Tanpa entry baru
+di 30 menit terakhir. Semua hitungan bilangan bulat (micro-USDC dan harga
+mentah), jadi dua eksekusi pada data yang sama menghasilkan order yang sama.
 """
 
 import json
 import sys
 
-# --- Strategy parameters (tuned on the dev window; see README) ---
-LOOKBACK_BARS = 60       # breakout: close above the max close of these bars
-ENTRY_STAKE_BPS = 750    # first slice: 7.5% of equity
-ENTRY_ADDS = ((0, 750), (50, 1000), (120, 500))  # (bps above entry, stake bps)
-STAKE_CAP_BPS = 3000     # at most 30% of equity in one symbol
-TP_STAGES = ((150, 5), (300, 5))    # (bps above entry, sell 1/N of qty)
-TRAIL_STAGES = ((100, 5), (200, 5))  # (bps below peak, sell 1/N of qty)
-MAX_SLIPPAGE_BPS = 100
-NO_ENTRY_LAST_MIN = 30   # minutes before window end with no new entries
-WINDOW_BARS = 1440       # both windows hold 1,440 one-minute bars
 BPS = 10_000
+LOOKBACK_BARS = 60
+TREND_BARS = 30
+WINDOW_BARS = 1_440
+TAIL_BARS = 30
+SLIPPAGE_CAP_BPS = 100
+WEIGHT_CAP_BPS = 3_000
+FIFTH = 5
+QUOTE_PER_TOKEN = 1_000_000_000
 
-SYMBOLS = ("NVDAX", "QQQX", "SPYX", "TSLAX")
+# Piramida: persen ekuitas per irisan, dan anak tangga harga (bps di atas
+# entry) yang harus dilewati sebelum irisan berikutnya boleh dibeli.
+SLICE_BPS = (750, 750, 1_000, 500)
+RUNG_BPS = (0, 0, 50, 120)
+
+TAKE_PROFIT_BPS = (150, 300)
+TRAIL_BPS = (100, 200)
 
 
-def value_of(qty, price):
-    # Quote units (USDC 1e-6): qty * price * 10^6 / 10^(8 + 7).
-    return qty * price // 1_000_000_000
+def _int(raw):
+    """Integer dari string angka mentah protokol."""
+    return int(raw)
 
 
-class Series:
-    """One symbol's bar history and position state."""
+class Book:
+    """Keadaan satu simbol: riwayat close, tahap piramida, entry, puncak."""
 
-    __slots__ = ("closes", "peak", "entry_price", "adds_done", "tps_done",
-                 "trails_done")
+    __slots__ = ("closes", "stage", "entry", "peak", "taken", "trailed")
 
     def __init__(self):
         self.closes = []
-        self.peak = None
-        self.entry_price = None
-        self.adds_done = 0
-        self.tps_done = 0
-        self.trails_done = 0
+        self.stage = 0
+        self.entry = 0
+        self.peak = 0
+        self.taken = [False, False]
+        self.trailed = [False, False]
 
-    def push(self, bar):
-        close = int(bar["c"])
+    def see(self, close):
+        """Catat close bar terbaru; perbarui puncak selama posisi terbuka."""
         self.closes.append(close)
-        if len(self.closes) > 240:
-            self.closes.pop(0)
-        if self.peak is not None and close > self.peak:
+        if self.stage and close > self.peak:
             self.peak = close
 
-    def ret(self, n):
-        if len(self.closes) < n + 1:
-            return None
-        old = self.closes[-1 - n]
-        return (self.closes[-1] - old) * BPS // old
+    def breaking_out(self):
+        """Close >= tertinggi 60 close sebelumnya dan return 30 bar >= 0."""
+        n = len(self.closes)
+        if n <= LOOKBACK_BARS:
+            return False
+        now = self.closes[-1]
+        if now < self.closes[-1 - TREND_BARS]:
+            return False
+        return now >= max(self.closes[-1 - LOOKBACK_BARS:-1])
 
-    def max_prev(self, n):
-        if len(self.closes) < n + 1:
-            return None
-        return max(self.closes[-1 - n:-1])
+    def past_rung(self):
+        """Close sudah di atas anak tangga irisan berikutnya, dari entry."""
+        rung = RUNG_BPS[self.stage]
+        return self.closes[-1] * BPS >= self.entry * (BPS + rung)
+
+    def exit_parts(self, qty):
+        """Seperlima posisi untuk tiap level exit yang baru tersentuh."""
+        if not self.stage or qty <= 0:
+            return []
+        close = self.closes[-1]
+        part = qty // FIFTH
+        if part <= 0:
+            return []
+        hits = []
+        for i, bps in enumerate(TAKE_PROFIT_BPS):
+            if not self.taken[i] and close * BPS >= self.entry * (BPS + bps):
+                self.taken[i] = True
+                hits.append(part)
+        for i, bps in enumerate(TRAIL_BPS):
+            if not self.trailed[i] and close * BPS <= self.peak * (BPS - bps):
+                self.trailed[i] = True
+                hits.append(part)
+        return hits
+
+    def note_buy(self, close):
+        """Catat satu irisan dibeli; entry pertama jadi acuan dan puncak."""
+        self.stage += 1
+        if self.stage == 1:
+            self.entry = close
+            self.peak = close
+
+
+# Urutan keputusan per simbol dalam satu batch:
+#   1. exit dulu: tiap level take-profit / trailing stop yang baru
+#      tersentuh melepas seperlimanya (qty // 5), sekali saja per level.
+#   2. entry/piramida: satu irisan per bar, hanya bila breakout masih
+#      berlaku dan close sudah di atas anak tangganya; tanpa entry baru
+#      di 30 bar terakhir window.
+# Ukuran beli = irisan persen ekuitas, dipotong oleh sisa ruang bobot
+# 30% per simbol (nilai posisi di close terakhir); irisan yang
+# jatuh di bawah notional minimum protokol tidak dikirim.
+# Order dirakit mengikuti urutan simbol dari hello; client id
+# a1-b<N> untuk beli dan a1-s<N> untuk jual dengan satu penghitung
+# global, supaya dua eksekusi pada data yang sama identik byte demi byte.
+# Puncak (peak) adalah close tertinggi sejak entry pertama;
+# entry tidak pernah diubah oleh irisan berikutnya.
+# Semua perbandingan memakai perkalian silang bilangan bulat (tanpa
+# pembagian pecahan), jadi tidak ada pembulatan yang bisa bergeser.
+class Desk:
+    """Meja: satu Book per simbol, penghitung order, dan aturan ukuran."""
+
+    def __init__(self, hello):
+        self.symbols = [item["symbol"] for item in hello["symbols"]]
+        self.books = {name: Book() for name in self.symbols}
+        self.min_notional = _int(hello["fees"]["min_notional_quote_units"])
+        self.counter = 0
+
+    def _sell(self, symbol, part):
+        self.counter += 1
+        return {
+            "side": "sell",
+            "client_id": "a1-s%d" % self.counter,
+            "symbol": symbol,
+            "qty": str(part),
+            "max_slippage_bps": SLIPPAGE_CAP_BPS,
+        }
+
+    def _buy(self, symbol, notional):
+        self.counter += 1
+        return {
+            "side": "buy",
+            "client_id": "a1-b%d" % self.counter,
+            "symbol": symbol,
+            "notional_quote_units": str(notional),
+            "max_slippage_bps": SLIPPAGE_CAP_BPS,
+        }
+
+    def on_batch(self, msg):
+        """Satu batch -> daftar order untuk reply-nya."""
+        seq = msg["seq"]
+        seen = set()
+        for bar in msg["bars"]:
+            name = bar["symbol"]
+            seen.add(name)
+            self.books[name].see(_int(bar["c"]))
+        held = {}
+        for item in msg["account"]["positions"]:
+            held[item["symbol"]] = _int(item["qty"])
+        equity = _int(msg["account"]["equity_quote_units"])
+        orders = []
+        for name in self.symbols:
+            if name not in seen:
+                continue
+            book = self.books[name]
+            qty = held.get(name, 0)
+            close = book.closes[-1]
+            for part in book.exit_parts(qty):
+                orders.append(self._sell(name, part))
+            if book.stage >= len(SLICE_BPS):
+                continue
+            if seq >= WINDOW_BARS - TAIL_BARS:
+                continue
+            if book.stage == 0:
+                go = book.breaking_out()
+            else:
+                go = qty > 0 and book.breaking_out() and book.past_rung()
+            if not go:
+                continue
+            want = equity * SLICE_BPS[book.stage] // BPS
+            room = equity * WEIGHT_CAP_BPS // BPS - qty * close // QUOTE_PER_TOKEN
+            notional = want if want < room else room
+            if notional < self.min_notional:
+                continue
+            orders.append(self._buy(name, notional))
+            book.note_buy(close)
+        return orders
 
 
 def main():
-    series = {s: Series() for s in SYMBOLS}
-    cash = 0
-    equity = 0
-    positions = {}
-    order_no = 0
-    first_close_ms = 0
-
-    out = sys.stdout
-
-    def reply(seq, orders):
-        out.write(json.dumps({"type": "reply", "seq": seq, "orders": orders},
-                             separators=(",", ":")) + "\n")
-        out.flush()
-
-    for raw in sys.stdin.buffer:
-        line = raw.strip()
+    """Loop NDJSON: hello sekali, satu reply per batch, berhenti di done."""
+    desk = None
+    for line in sys.stdin:
+        line = line.strip()
         if not line:
             continue
-        msg = json.loads(line.decode("utf-8"))
+        msg = json.loads(line)
         kind = msg.get("type")
         if kind == "hello":
-            first_close_ms = int(msg["first_close_ms"])
-            cash = int(msg["capital"]["quote_units"])
-            equity = cash
-            continue
-        if kind == "done":
+            desk = Desk(msg)
+        elif kind == "batch":
+            reply = {"type": "reply", "seq": msg["seq"], "orders": desk.on_batch(msg)}
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+        elif kind == "done":
             break
-        if kind != "batch":
-            continue
-        seq = int(msg["seq"])
-        t = int(msg["t"])
-        fresh = set()
-        for bar in msg["bars"]:
-            series[bar["symbol"]].push(bar)
-            fresh.add(bar["symbol"])
-        account = msg["account"]
-        cash = int(account["cash_quote_units"])
-        equity = int(account["equity_quote_units"])
-        positions = {p["symbol"]: (int(p["qty"]), int(p["cost_quote_units"]))
-                     for p in account["positions"]}
-        orders = []
-        cash_left = cash
-
-        def sell(sym, qty):
-            nonlocal order_no
-            if qty <= 0:
-                return
-            order_no += 1
-            orders.append({
-                "side": "sell",
-                "client_id": "a1-s%d" % order_no,
-                "symbol": sym,
-                "qty": str(qty),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-
-        def buy(sym, stake):
-            nonlocal order_no, cash_left
-            if stake > cash_left:
-                stake = cash_left
-            if stake < 1_000_000:
-                return False
-            order_no += 1
-            orders.append({
-                "side": "buy",
-                "client_id": "a1-b%d" % order_no,
-                "symbol": sym,
-                "notional_quote_units": str(stake),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-            cash_left -= stake
-            return True
-
-        no_entry = t >= first_close_ms + (WINDOW_BARS - NO_ENTRY_LAST_MIN) * 60_000
-        for sym in SYMBOLS:
-            if sym not in fresh:
-                continue
-            sr = series[sym]
-            close = sr.closes[-1]
-            if sym in positions:
-                qty = positions[sym][0]
-                # Pyramid into strength, one add per bar at most.
-                if sr.adds_done < len(ENTRY_ADDS):
-                    bps_above, add_stake = ENTRY_ADDS[sr.adds_done]
-                    val = value_of(qty, close)
-                    cap = equity * STAKE_CAP_BPS // BPS
-                    if (close * BPS >= sr.entry_price * (BPS + bps_above)
-                            and val < cap):
-                        if buy(sym, min(equity * add_stake // BPS,
-                                        cap - val, cash_left)):
-                            sr.adds_done += 1
-                        continue
-                # Profit-taking, one stage per bar at most.
-                if sr.tps_done < len(TP_STAGES):
-                    bps_above, denom = TP_STAGES[sr.tps_done]
-                    if close * BPS >= sr.entry_price * (BPS + bps_above):
-                        sell(sym, qty // denom)
-                        sr.tps_done += 1
-                        continue
-                # Trailing stop, one stage per bar at most.
-                if sr.trails_done < len(TRAIL_STAGES):
-                    bps_below, denom = TRAIL_STAGES[sr.trails_done]
-                    dd = ((sr.peak - close) * BPS // sr.peak
-                          if sr.peak else 0)
-                    if dd >= bps_below:
-                        sell(sym, qty // denom)
-                        sr.trails_done += 1
-                        continue
-                continue
-            if no_entry:
-                continue
-            hi = sr.max_prev(LOOKBACK_BARS)
-            mom = sr.ret(30)
-            if hi is None or close <= hi or mom is None or mom < 0:
-                continue
-            if buy(sym, equity * ENTRY_STAKE_BPS // BPS):
-                sr.peak = close
-                sr.entry_price = close
-                sr.adds_done = 0
-                sr.tps_done = 0
-                sr.trails_done = 0
-        reply(seq, orders)
 
 
 if __name__ == "__main__":
